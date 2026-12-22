@@ -8,6 +8,7 @@ This Python script checks for stale DNS A records by verifying the activity stat
 
 - Reads subdomains from a file
 - Checks DNS A records for each subdomain
+- Flags CNAMEs that point at names that no longer exist
 - Verifies if the IP is active using HTTP/HTTPS requests
 - Performs WHOIS lookups on inactive IPs
 - Outputs results to a CSV file
@@ -16,7 +17,7 @@ This Python script checks for stale DNS A records by verifying the activity stat
 
 1. Clone this repository or download the script files.
 
-2. Ensure you have Python 3.7+ installed.
+2. Ensure you have Python 3.11+ installed.
 
 3. Install the required dependencies:
 
@@ -29,11 +30,14 @@ This Python script checks for stale DNS A records by verifying the activity stat
 Run the script from the command line:
 
 ```
-python stale_subdomain_checker.py input_file.txt -o output_file.csv
+python main.py input_file.txt -o output_file.csv
 ```
 
 - `input_file.txt`: Path to a file containing a list of subdomains (one per line)
 - `-o output_file.csv`: (Optional) Path to the output CSV file (default: stale_records.csv)
+- `-w 30`: (Optional) Subdomains checked in parallel
+- `-t 5`: (Optional) Network timeout in seconds
+- `--all`: (Optional) Save every result, not only potential stale records
 
 ## Output
 
@@ -44,6 +48,7 @@ The script will generate a CSV file with the following columns:
 - Status
 - WHOIS Info
 - Timestamp
+- CNAME
 
 ## License and Usage
 

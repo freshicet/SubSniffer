@@ -1,128 +1,184 @@
-import dns.resolver
-import concurrent.futures
 import argparse
-from tqdm import tqdm
+import concurrent.futures
 import csv
-from datetime import datetime
-from ipwhois import IPWhois
 import json
-import requests
-from requests.exceptions import SSLError
+import socket
+from datetime import datetime
+from functools import lru_cache
+from ipaddress import ip_address
+
+import dns.exception
+import dns.resolver
+import urllib3
+from ipwhois import IPWhois
+from tqdm import tqdm
+
+# Certificates are deliberately not verified: we only care whether a host answers.
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+FLAGGED = ("Inactive", "Dangling CNAME")
 
 
-def check_ip(ip):
-    try:
-        # First, try HTTP
-        response = requests.get(
-            f"http://{ip}", timeout=5, allow_redirects=False)
-        active_codes = {200, 301, 302, 307, 308, 401, 403, 404, 426, 503}
-        if response.status_code in active_codes:
-            return "Active (HTTP)"
-    except requests.RequestException:
-        pass  # If HTTP fails, we'll try HTTPS
+def read_subdomains(file_path):
+    """Return unique hostnames, ignoring blank lines, comments, schemes and paths."""
+    names = {}
+    with open(file_path, encoding="utf-8-sig") as f:
+        for line in f:
+            name = line.split("#")[0].strip().lower()
+            name = name.split("://")[-1].split("/")[0].split(":")[0].rstrip(".")
+            if name:
+                names[name] = None  # dict keeps the file's order
+    return list(names)
 
-    try:
-        # Try HTTPS
-        response = requests.get(
-            f"https://{ip}", timeout=5, allow_redirects=False, verify=False)
-        active_codes = {200, 301, 302, 307, 308, 401, 403, 404, 426, 503}
-        if response.status_code in active_codes:
-            return "Active (HTTPS)"
-    except SSLError as e:
-        # Check if it's a certificate error
-        if "SSL_ERROR_BAD_CERT_DOMAIN" in str(e):
-            return "Active (HTTPS with cert error)"
-    except requests.RequestException:
-        pass
 
+def get_cname_chain(name, resolver):
+    chain = []
+    for _ in range(10):  # guards against CNAME loops
+        try:
+            answer = resolver.resolve(name, "CNAME")
+        except dns.exception.DNSException:
+            break
+        name = answer[0].target.to_text().rstrip(".")
+        chain.append(name)
+    return chain
+
+
+def check_ip(ip, host, timeout):
+    """Probe ports 80 and 443 on this IP, sending the subdomain as Host and SNI."""
+    open_ports = []
+    for scheme, port in (("http", 80), ("https", 443)):
+        try:
+            socket.create_connection((ip, port), timeout=timeout).close()
+        except OSError:
+            continue
+        open_ports.append(str(port))
+
+        if scheme == "http":
+            pool = urllib3.HTTPConnectionPool(ip, port)
+        else:
+            pool = urllib3.HTTPSConnectionPool(
+                ip, port, server_hostname=host,
+                cert_reqs="CERT_NONE", assert_hostname=False)
+        try:
+            with pool:
+                response = pool.request(
+                    "GET", "/", headers={"Host": host}, timeout=timeout,
+                    retries=False, redirect=False, preload_content=False)
+                response.close()  # status only, no body download
+            return f"Active ({scheme.upper()} {response.status})"
+        except (urllib3.exceptions.HTTPError, OSError):
+            pass  # port is open but did not speak HTTP; try the next one
+
+    if open_ports:
+        return f"Active (port {'/'.join(open_ports)} open, no HTTP response)"
     return "Inactive"
 
 
-def get_subdomains_from_file(file_path):
-    with open(file_path, 'r') as f:
-        return [line.strip() for line in f if line.strip()]
-
-
+@lru_cache(maxsize=None)
 def get_whois_info(ip):
     try:
-        obj = IPWhois(ip)
-        results = obj.lookup_rdap(depth=1)
+        results = IPWhois(ip).lookup_rdap(depth=1)
         return json.dumps({
             "asn_description": results.get("asn_description"),
             "country": results.get("asn_country_code"),
-            "org": results.get("network", {}).get("name")
+            "org": (results.get("network") or {}).get("name"),
         })
     except Exception as e:
-        return f"Whois lookup failed: {str(e)}"
+        return f"Whois lookup failed: {e}"
 
 
-def check_subdomain(subdomain):
+def check_subdomain(subdomain, resolver, timeout):
+    """Return rows of (subdomain, ip, status, whois_info, cname_chain)."""
     try:
-        answers = dns.resolver.resolve(subdomain, 'A')
-        results = []
+        cnames = get_cname_chain(subdomain, resolver)
+        chain = " -> ".join(cnames)
+        try:
+            answers = resolver.resolve(subdomain, "A")
+        except dns.resolver.NXDOMAIN:
+            status = "Dangling CNAME" if cnames else "No such domain"
+            return [(subdomain, "N/A", status, "", chain)]
+        except dns.resolver.NoAnswer:
+            return [(subdomain, "N/A", "No A record", "", chain)]
+
+        rows = []
         for rdata in answers:
             ip = rdata.to_text()
-            status = check_ip(ip)
-            whois_info = get_whois_info(ip) if "Inactive" in status else ""
-            results.append((subdomain, ip, status, whois_info))
-        return results
-    except dns.resolver.NXDOMAIN:
-        return [(subdomain, "N/A", "No such domain", "")]
-    except dns.resolver.NoAnswer:
-        return [(subdomain, "N/A", "No A record", "")]
+            if not ip_address(ip).is_global:
+                rows.append((subdomain, ip, "Non-public IP (not probed)", "", chain))
+                continue
+            status = check_ip(ip, subdomain, timeout)
+            whois_info = get_whois_info(ip) if status == "Inactive" else ""
+            rows.append((subdomain, ip, status, whois_info, chain))
+        return rows
     except Exception as e:
-        return [(subdomain, "N/A", f"Error - {str(e)}", "")]
+        return [(subdomain, "N/A", f"Error - {e}", "", "")]
 
 
-def main(subdomain_file, output_file):
-    print(f"Reading subdomains from file: {subdomain_file}")
-    subdomains = get_subdomains_from_file(subdomain_file)
-
+def main(subdomain_file, output_file, workers=30, timeout=5.0, save_all=False):
+    subdomains = read_subdomains(subdomain_file)
     if not subdomains:
         print("No subdomains found in the file.")
         return
 
-    print(
-        f"Found {len(subdomains)} subdomains. Checking A records and performing Whois lookups...")
+    print(f"Checking {len(subdomains)} unique subdomains...")
 
-    stale_records = []
+    resolver = dns.resolver.Resolver()
+    resolver.lifetime = timeout
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
-        future_to_subdomain = {executor.submit(
-            check_subdomain, subdomain): subdomain for subdomain in subdomains}
-        for future in tqdm(concurrent.futures.as_completed(future_to_subdomain), total=len(subdomains)):
-            subdomain = future_to_subdomain[future]
-            try:
-                results = future.result()
-                for result in results:
-                    subdomain, ip, status, whois_info = result
-                    print(f"{subdomain}: {ip} ({status})")
-                    if "Inactive" in status:
-                        print(
-                            f"Potential stale record found: {subdomain}: {ip}")
-                        stale_records.append(result)
-            except Exception as exc:
-                print(f"{subdomain} generated an exception: {exc}")
-
-    print(
-        f"Writing {len(stale_records)} potential stale records to {output_file}")
-    with open(output_file, 'w', newline='') as f:
+    saved = errors = 0
+    # Rows are written as they arrive, so an interrupted scan keeps its results.
+    with open(output_file, "w", newline="", encoding="utf-8") as f, \
+            concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
         writer = csv.writer(f)
-        writer.writerow(['Subdomain', 'IP', 'Status',
-                        'Whois Info', 'Timestamp'])
-        for record in stale_records:
-            writer.writerow(list(record) + [datetime.now().isoformat()])
+        writer.writerow(["Subdomain", "IP", "Status", "Whois Info",
+                         "Timestamp", "CNAME"])
+        futures = [executor.submit(check_subdomain, name, resolver, timeout)
+                   for name in subdomains]
+        try:
+            for future in tqdm(concurrent.futures.as_completed(futures),
+                               total=len(futures)):
+                for subdomain, ip, status, whois_info, chain in future.result():
+                    flagged = status in FLAGGED
+                    errors += status.startswith("Error")
+                    if flagged:
+                        tqdm.write(f"Potential stale record: {subdomain}: {ip} ({status})")
+                    if flagged or save_all:
+                        writer.writerow([subdomain, ip, status, whois_info,
+                                         datetime.now().isoformat(), chain])
+                        f.flush()
+                        saved += 1
+        except KeyboardInterrupt:
+            for future in futures:
+                future.cancel()
+            print("\nInterrupted; partial results kept.")
 
-    print("Scan complete. Results saved to file.")
+    print(f"Wrote {saved} records to {output_file}")
+    if errors:
+        print(f"{errors} lookups failed. Run with --all to see which ones.")
+
+
+def positive(number_type):
+    def parse(text):
+        value = number_type(text)
+        if value <= 0:
+            raise argparse.ArgumentTypeError("must be greater than 0")
+        return value
+    return parse
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="Check for stale DNS A records and perform Whois lookups")
+        description="Check for stale DNS A records and dangling CNAMEs")
     parser.add_argument(
-        "input_file", help="Path to file containing list of full subdomain names (one per line)")
+        "input_file", help="File of full subdomain names, one per line")
     parser.add_argument("-o", "--output", default="stale_records.csv",
-                        help="Path to output CSV file for stale records (default: stale_records.csv)")
+                        help="Output CSV path (default: stale_records.csv)")
+    parser.add_argument("-w", "--workers", type=positive(int), default=30,
+                        help="Subdomains checked in parallel (default: 30)")
+    parser.add_argument("-t", "--timeout", type=positive(float), default=5.0,
+                        help="Network timeout in seconds (default: 5)")
+    parser.add_argument("--all", action="store_true",
+                        help="Save every result, not only potential stale records")
     args = parser.parse_args()
 
-    main(args.input_file, args.output)
+    main(args.input_file, args.output, args.workers, args.timeout, args.all)

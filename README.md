@@ -8,6 +8,7 @@ Born from the brilliant minds of a human and their AI assistant, SubSniffer is h
 
 - 📚 Devours subdomain lists like a bookworm on a binge
 - 🔎 Scrutinizes DNS A records with the precision of a master detective
+- 🪝 Flags CNAMEs that point at names that no longer exist
 - 🏃‍♂️ Sprints through HTTP/HTTPS requests to check if IPs are still kicking
 - 🕵️‍♀️ Digs deep with WHOIS lookups on those suspiciously quiet IPs
 - 📊 Serves up results in a neat CSV file, because who doesn't love a good spreadsheet?
@@ -15,7 +16,7 @@ Born from the brilliant minds of a human and their AI assistant, SubSniffer is h
 ## 🛠️ Installation: Let's Get This Party Started!
 
 1. Clone this repo faster than you can say "subdomain takeover"!
-2. Make sure you've got Python 3.7+ (we're not living in the digital stone age here)
+2. Make sure you've got Python 3.11+ (we're not living in the digital stone age here)
 3. Install the dependencies with a magical incantation:
    ```
    pip install -r requirements.txt
@@ -26,11 +27,14 @@ Born from the brilliant minds of a human and their AI assistant, SubSniffer is h
 Fire up your terminal and let's roll:
 
 ```
-python stale_subdomain_checker.py input_file.txt -o output_file.csv
+python main.py input_file.txt -o output_file.csv
 ```
 
 - `input_file.txt`: Your list of subdomains (one per line, like a well-behaved queue)
 - `-o output_file.csv`: Where you want the juicy results (default: `stale_records.csv`)
+- `-w 30`: (Optional) Subdomains checked in parallel
+- `-t 5`: (Optional) Network timeout in seconds
+- `--all`: (Optional) Save every result, not only potential stale records
 
 ## 📊 Output: The Treasure Trove
 
@@ -41,6 +45,7 @@ SubSniffer will conjure up a CSV file with these golden columns:
 - Status (Alive, or... not so much)
 - WHOIS Info (The backstory)
 - Timestamp (When we caught 'em)
+- CNAME (The chain of aliases, if any)
 
 ## 🎭 License and Usage: With Great Power...
 
