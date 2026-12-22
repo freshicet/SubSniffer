@@ -6,6 +6,7 @@ import socket
 from datetime import datetime
 from functools import lru_cache
 from ipaddress import ip_address
+from pathlib import Path
 
 import dns.exception
 import dns.resolver
@@ -169,8 +170,12 @@ def positive(number_type):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         description="Check for stale DNS A records and dangling CNAMEs")
-    parser.add_argument(
-        "input_file", help="File of full subdomain names, one per line")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument(
+        "input_file", nargs="?",
+        help="File of full subdomain names, one per line")
+    source.add_argument(
+        "-f", "--file", help="Same as input_file, given as an option")
     parser.add_argument("-o", "--output", default="stale_records.csv",
                         help="Output CSV path (default: stale_records.csv)")
     parser.add_argument("-w", "--workers", type=positive(int), default=30,
@@ -181,4 +186,10 @@ if __name__ == "__main__":
                         help="Save every result, not only potential stale records")
     args = parser.parse_args()
 
-    main(args.input_file, args.output, args.workers, args.timeout, args.all)
+    path = Path(args.file or args.input_file).expanduser()
+    if not path.is_file() and path.name == str(path):
+        path = Path(__file__).parent / path  # bare name: try the script's folder
+    if not path.is_file():
+        parser.error(f"input file not found: {args.file or args.input_file}")
+
+    main(path, args.output, args.workers, args.timeout, args.all)

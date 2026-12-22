@@ -30,10 +30,11 @@ This Python script checks for stale DNS A records by verifying the activity stat
 Run the script from the command line:
 
 ```
-python main.py input_file.txt -o output_file.csv
+python main.py -f input_file.txt -o output_file.csv
 ```
 
 - `input_file.txt`: Path to a file containing a list of subdomains (one per line)
+- `-f` / `--file`: The input file. A bare filename is looked for in the current folder, then next to `main.py`
 - `-o output_file.csv`: (Optional) Path to the output CSV file (default: stale_records.csv)
 - `-w 30`: (Optional) Subdomains checked in parallel
 - `-t 5`: (Optional) Network timeout in seconds

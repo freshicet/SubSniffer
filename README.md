@@ -27,10 +27,11 @@ Born from the brilliant minds of a human and their AI assistant, SubSniffer is h
 Fire up your terminal and let's roll:
 
 ```
-python main.py input_file.txt -o output_file.csv
+python main.py -f input_file.txt -o output_file.csv
 ```
 
 - `input_file.txt`: Your list of subdomains (one per line, like a well-behaved queue)
+- `-f` / `--file`: The input file. A bare filename is looked for in the current folder, then next to `main.py`
 - `-o output_file.csv`: Where you want the juicy results (default: `stale_records.csv`)
 - `-w 30`: (Optional) Subdomains checked in parallel
 - `-t 5`: (Optional) Network timeout in seconds
